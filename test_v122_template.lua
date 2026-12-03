@@ -256,7 +256,7 @@ end
 -- appended programmatically by the driver.
 -- POOL_AND_FOV_SECTION
 
-print("================ summary ================"
+print("================ summary ================")
 print(("TOTAL FAILURES: %d"):format(#FAILURES))
 for _, f in ipairs(FAILURES) do print("  - " .. f) end
 os.exit(#FAILURES)
