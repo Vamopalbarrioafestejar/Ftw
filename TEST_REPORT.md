@@ -1,35 +1,68 @@
-# FateWare v1.2.1 — Offline Test Report
+# FateWare v1.2.2 — Offline Test Report
 
-Date: 2026-12-03
-Harness: `scripts/test_v121.lua` (Lua 5.5 via lupa), run against the exact
-logic extracted from `FateWare v1.2.1.lua`. Result: **28/28 PASS, 0 failures.**
+Date: 2026-12-03 (UTC)
+Harness: `test_v122.lua` (assembled by `build_test_v122.py`, run under Lua 5.5
+via lupa; `run_v122_tests.sh` reproduces the whole run). Result: **33/33 PASS,
+0 failures.**
 
-## What the harness is (and is not)
+## How this report differs from the v1.2.1 one
 
-The harness mocks the Roblox executor API (`Drawing`, `getgenv`,
-`workspace`/camera/Instance-shaped models, `Highlight`-style objects,
-`setfflag`/`getfflag`, `settings().FFlags`, a file system) and then runs
-the *actual* patched code bodies from the script — the dependency
-fingerprint checks, the FFlag journal (`SetFFlag` / `RestoreFlags` /
-`ClearFlags`), and the NPC ESP pool (`acquire` / `release` / `scanTargets`
-/ `drawTarget` / the frame loop / unload). It is not an in-game run: it
-proves the logic of these paths, not that the game's instances behave as
-assumed.
+The v1.2.1 harness hand-transcribed the logic under test. For the FFlag suite
+that transcription silently mirrored the production `ClearFlags` bug —
+the test asserted the broken `return true` behavior — and the report claimed
+the harness ran "the exact patched code extracted from the production
+script", which was false for that suite. The 28/28 result verified the mock,
+not the shipped code.
 
-## Bugs the harness found in v1.2 (fixed in v1.2.1)
+v1.2.2 enforces a different rule: **no hand-maintained copies.**
+`build_test_v122.py` reads the shipped source file, cuts out the production
+function text between fixed anchors, and splices it into the test template
+at run time:
 
-1. **Pool bin-key mismatch (real churn bug).** `release()` was called with
-   slot keys (`box`, `hpBg`, `tracer`…) but `acquire()` pops from class
-   bins (`rect`, `text`, `line`). Objects released into `pool.box` could
-   never be re-acquired — silently reintroducing `Drawing.new` churn
-   whenever a slot toggled off/on or a target left and re-entered the
-   screen. Symptom in the harness: pool held 25 objects but the
-   per-class bins counted 0 rects; a "back on screen" frame created 20
-   new drawings instead of 0. Fixed with the `SLOT_CLASS` map.
-2. **Line-count constant off by one.** The pinned line count was computed
-   as 6770 in Python but the Lua formula (`gsub("\n")+1`) yields 6771
-   (the source ends with a newline). The pristine source failed its own
-   fingerprint check. Corrected to 6771.
+| Suite | Text executed | Extraction anchors |
+| --- | --- | --- |
+| [A] fingerprint fallback | the `else`-branch of `loadFatality` (no-crypto path) | `local n = #src` … final `fail("bytesum")` check |
+| [B] FFlag journal | `local FFlagHandler = {}` … `local FFlagPresets` (readJournal, writeJournal, captureOriginal, readSettingFlag, SetFFlag, GetFFlag, BulkSet, RestoreFlags, ClearFlags, GetStats) plus the Clear All button's exact callback body | fixed string anchors |
+| [C] NPC ESP pool | the pool IIFE: `getgenv().CFG = {` … the pool's `Library:OnUnload` (NPC names, `isNpcModel`, `acquire`/`release`/`releaseAll`, `scanTargets`, `drawTarget`, `SLOT_CLASS`, unload) | fixed string anchors |
+| [D] Custom FOV | the whole FOV feature body inside its `task.spawn` (savedFov, `restoreFov`, `onFovStepped`, toggle + slider callbacks, unload wiring); the harness drives the captured callbacks | fixed string anchors |
+
+The harness defines only the environment the production text expects
+(executor API mocks: `Drawing`, `getgenv`, Instance-shaped models,
+`setfflag`/`getfflag`/`settings().FFlags`, a file system, `Vector3` with
+metamethods). If the shipped source changes, the harness tests the new text
+— it cannot drift. If an anchor disappears, or a splice marker appears more
+than once, assembly fails loudly.
+
+## Negative control (why 33/33 means something this time)
+
+The two v1.2.1 FFlag bugs were reintroduced into a copy of the source and the
+harness was rebuilt against it:
+
+| Reintroduced bug | Checks that failed |
+| --- | --- |
+| `ClearFlags` returns `true` and wipes the journal | B2 (button body errors on boolean concat), B2b (no toast), B3 (failure not reported), B3b (journal entry lost) |
+| `captureOriginal` pcall swallows the settings fallback value | B5 (settings-only original not captured) |
+
+Everything else stayed green, and the same control on the fixed source is
+green across the board — so the checks genuinely discriminate.
+
+## Bugs found by this pass (fixed in v1.2.2, shipped)
+
+1. **Clear All button was broken in production.** `ClearFlags` returned a
+   bare `true` while the UI callback does `restored .. " flag(s)…"` —
+   boolean concatenation, so the toast errored and never appeared, and
+   `#failed` on nil would have been next. Now returns
+   `(restoredCount, failedList)` via `RestoreFlags`.
+2. **Clear All could permanently drop failed restorations.** The old
+   `writeJournal({})` wiped journal entries whose flags failed to restore,
+   making them unrestorable. Failed and unknown-original entries are now
+   preserved (B3/B3b/B4).
+3. **`captureOriginal` settings fallback never returned a value.** The
+   `return` inside `pcall(function() … end)` only left the callback. The
+   fallback now captures and returns the pcall result (B5).
+4. **Custom FOV reset to a hardcoded 70**, overwriting the camera's real
+   pre-enable value. Now snapshots the FOV on first enable and restores it
+   on disable/unload (D1–D3).
 
 ## Results by suite
 
@@ -37,60 +70,71 @@ assumed.
 
 | # | Test | Result |
 | --- | --- | --- |
-| A1 | Pinned source passes all fingerprint checks | PASS |
-| A2 | Same-size single-byte flip is rejected | PASS |
-| A3 | Size change is rejected | PASS |
-| A4 | Head (comment area) tamper is rejected | PASS |
-| A5 | Tail tamper is rejected | PASS |
-| A6 | Canary-region tamper is rejected | PASS |
+| A1 | Pinned source passes all fingerprint checks (real pinned Fatality source: 218,276 bytes, sha256 `ccb70d…`, 6771 lines, bytesum 17,131,550) | PASS |
+| A2 | Same-size mid-file byte flip rejected | PASS |
+| A3 | Size change rejected | PASS |
+| A4 | Head (first 64 bytes) tamper rejected | PASS |
+| A5 | Tail (last 64 bytes) tamper rejected | PASS |
+| A6 | Canary-region tamper rejected | PASS |
 
-### [B] FFlag journal: Clear / Restore — 14/14
+### [B] FFlag journal — 14/14
 
 | # | Test | Result |
 | --- | --- | --- |
-| B1a | `SetFFlag` succeeds and applies live | PASS |
-| B1b | Journal captures the original value | PASS |
-| B1c | `RestoreFlags` re-applies the original live | PASS |
-| B1d | Journal cleared after a full restore | PASS |
-| B2 | `setfflag` broken: restore still works via `settings().FFlags` fallback | PASS |
-| B2b | Journal cleared after fallback restore | PASS |
-| B2c | All restore paths broken: entry kept for manual restore | PASS |
-| B2c-b | Kept entry preserved verbatim | PASS |
-| B3 | v1.1 flat journal (no originals): reported "original unknown", kept | PASS |
-| B3b | Unknown-original entry preserved | PASS |
-| B4 | `ClearFlags` restores originals, then wipes the journal | PASS |
-| B5 | Repeated `SetFFlag` on the same flag keeps the FIRST original | PASS |
+| B1a | SetFFlag applies the value live | PASS |
+| B1b | Journal captured the original (60) | PASS |
+| B1c | RestoreFlags restores the original live value | PASS |
+| B1d | Journal cleared after full restore | PASS |
+| B2 | The production Clear All button body runs without error (return contract) | PASS |
+| B2b | Notification text reports "1 flag(s) restored", no failures | PASS |
+| B2c | Journal empty after successful Clear All | PASS |
+| B3 | All restore paths broken → ClearFlags reports the failure, keeps the entry | PASS |
+| B3b | Failed entry preserved verbatim in the journal (original + current) | PASS |
+| B3c | Live value untouched by the failed restore (still injected) | PASS |
+| B4 | Unknown original (v1.1 flat journal) reported as "original unknown", entry kept | PASS |
+| B4b | Unknown-original entry preserved | PASS |
+| B5 | captureOriginal finds a settings()-only value (the v1.2.1 fallback bug) | PASS |
+| B6 | Repeated SetFFlag keeps the FIRST original | PASS |
 
 ### [C] NPC ESP Drawing pool — 9/9
 
 | # | Test | Result |
 | --- | --- | --- |
-| C1 | 100 frames, 5 NPCs: each drawing created exactly once (no churn) | PASS |
-| C1b | All 25 drawings visible while 5 NPCs on screen | PASS |
-| C2 | Off-screen: slots released immediately, nothing stale visible, no active entries | PASS |
-| C3 | Back on screen: pooled objects reused, zero new `Drawing.new` | PASS |
-| C4 | Dead NPC (health 0): excluded and released | PASS |
-| C5 | Despawned NPC (removed from workspace): released | PASS |
-| C6 | Toggle off: everything hidden | PASS |
-| C8 | 10× toggle churn: no object leak | PASS |
-| C7 | Unload: nothing visible, every object `Remove()`d, pool and active empty | PASS |
+| C1 | 100 frames create objects exactly once (no churn; 25 drawings for 5 NPCs) | PASS |
+| C1b | 25 drawings visible with 5 NPCs on screen | PASS |
+| C2 | Off-screen targets release immediately (no stale drawings) | PASS |
+| C3 | Back on screen reuses the pool (zero new `Drawing.new`) | PASS |
+| C4 | Dead NPC excluded and released | PASS |
+| C5 | Despawned NPC released | PASS |
+| C6 | Toggle off hides everything | PASS |
+| C8 | Toggle churn: no object leak | PASS |
+| C7 | Unload: nothing visible, every object `Remove()`d, pool empty | PASS |
 
-## Unload audit (v1.2.1)
+### [D] Custom FOV — 4/4
 
-36 connection sites (`RenderStepped` / `Heartbeat` / `Stepped` /
-`InputBegan` / `InputEnded` / `JumpRequest`) — every one is either stored
-in a tracked variable disconnected on unload, registered through
-`Library:OnUnload`, held in `ui.Connections` (destroyed with the UI), or
-self-disconnecting. Poll loops: 3 gated by `ScriptDead` (set on unload),
-LagSwitch/backtrack loops exit when their feature is disabled on unload,
-and the loader loop is bounded (10 s). Two v1.2 gaps found and fixed in
-this pass: Backtrack (loop + connection + chams clone) and Custom FOV
-(connection + FOV reset).
+| # | Test | Result |
+| --- | --- | --- |
+| D1 | Enable applies the custom FOV (90) | PASS |
+| D2 | Disable restores the user's actual FOV (84, not 70) | PASS |
+| D2b | Slider applies live while enabled | PASS |
+| D3 | Unload restores the original FOV (84, not 70) | PASS |
 
-## Remaining caveats (unchanged from v1.2, see README)
+## What this still does not cover
 
-- The no-crypto fingerprint fallback is best-effort; the sha256 path is
-  the real guarantee.
-- Game-update fragility for hardcoded Evade remotes/instances.
-- No in-game execution of the full script — feature-by-feature testing in
-  the target game is still required.
+The full script has never been executed inside Roblox. The harness proves
+the FFlag, pool, FOV and fingerprint logic against mocks; it does not prove
+the game's instances match the assumptions (`workspace.Game.Players`,
+remotes, Rig attributes), the Fatality UI loads in a real executor, or that
+every other feature's in-game behavior is correct. Test each feature
+individually in the target game before trusting a session to it.
+
+## Reproducing
+
+```bash
+./run_v122_tests.sh
+```
+
+Downloads the pinned Fatality source if missing (integrity-verified by the
+A-suite itself), rebuilds `test_v122.lua` from the shipped source via
+`build_test_v122.py`, and runs all 33 checks. Requires `python3` with
+`lupa` (`pip install lupa`).
